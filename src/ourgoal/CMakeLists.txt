@@ -11,8 +11,10 @@ find_package(catkin REQUIRED COMPONENTS
   actionlib
   actionlib_msgs
   geometry_msgs
+  nav_msgs
   roscpp
   rospy
+  sensor_msgs
   std_msgs
   tf
   tf2
@@ -118,7 +120,7 @@ generate_messages(
 catkin_package(
 #  INCLUDE_DIRS include
 #  LIBRARIES ourgoal
- CATKIN_DEPENDS actionlib actionlib_msgs geometry_msgs roscpp rospy std_msgs message_runtime pcl_work
+ CATKIN_DEPENDS actionlib actionlib_msgs geometry_msgs nav_msgs roscpp rospy sensor_msgs std_msgs message_runtime pcl_work
 #  DEPENDS system_lib
 )
 
@@ -152,7 +154,22 @@ add_executable(PID_test src/PID_test.cpp)
 add_executable(TransformListener2 src/TransformListener2.cpp)
 add_executable(switch src/switch.cpp)
 add_executable(switch_test src/switch_test.cpp)
-add_executable(switch_test2 src/switch_test2.cpp)
+add_executable(switch_test2
+  src/switch_test2.cpp
+  src/switch2_core.cpp
+  src/switch2_initial_tasks.cpp
+  src/switch2_warehouse.cpp
+  src/switch2_final_tasks.cpp
+  src/switch2_tts.cpp
+)
+add_executable(switch_test2_pro
+  src/switch_test2_pro.cpp
+  src/switch2_core.cpp
+  src/switch2_initial_tasks_pro.cpp
+  src/switch2_warehouse.cpp
+  src/switch2_final_tasks.cpp
+  src/switch2_tts.cpp
+)
 add_executable(callback src/callback.cpp)
 add_executable(getLaserPoint src/getLaserPoint.cpp)
 add_executable(vision_line2 src/vision_line2.cpp)
@@ -171,6 +188,7 @@ add_dependencies(TransformListener2 ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin
 add_dependencies(switch ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 add_dependencies(switch_test ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 add_dependencies(switch_test2 ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
+add_dependencies(switch_test2_pro ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 add_dependencies(callback ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 add_dependencies(getLaserPoint ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
 add_dependencies(vision_line2 ${${PROJECT_NAME}_EXPORTED_TARGETS} ${catkin_EXPORTED_TARGETS})
@@ -189,6 +207,9 @@ target_link_libraries(switch_test
   ${catkin_LIBRARIES}
 )
 target_link_libraries(switch_test2
+  ${catkin_LIBRARIES}
+)
+target_link_libraries(switch_test2_pro
   ${catkin_LIBRARIES}
 )
 target_link_libraries(TransformListener2

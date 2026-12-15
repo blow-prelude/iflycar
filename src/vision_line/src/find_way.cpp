@@ -1,5 +1,6 @@
 #include <opencv2/opencv.hpp>
 #include "camera_capture.h"
+#include "ground_perspective.h"
 #include "image_process.h"
 #include <chrono>
 #include <thread>
@@ -10,10 +11,7 @@ enum ProcessState
     STRAIGHT_TRACKING = 1,
     RIGHT_TURNING = 2,
     LEFT_TURNING = 3,
-    CORNERING = 4,
-    CROSS = 5,
-    TURNING = 6,
-    TRACKING2 = 7
+
 };
 
 const char *state_name(ProcessState s)
@@ -28,14 +26,6 @@ const char *state_name(ProcessState s)
         return "RIGHT_TURNING";
     case LEFT_TURNING:
         return "LEFT_TURNING";
-    case CORNERING:
-        return "CORNERING";
-    case CROSS:
-        return "CROSS";
-    case TURNING:
-        return "TURNING";
-    case TRACKING2:
-        return "TRACKING2";
     default:
         return "UNKNOWN";
     }
@@ -87,6 +77,26 @@ int main()
     // 参数
     int turning_end_x_error_abs_max_ = 15;                          // 转弯结束时 x_error 最大绝对值
     std::chrono::seconds corner_delay_s_ = std::chrono::seconds(3); // 直行状态延时进入CROSS状态的时间
+    SearchSide straight_track_side = LEFT_ONLY;                     // STRAIGHT_TRACKING 走哪一边：LEFT_ONLY / RIGHT_ONLY / BOTH
+
+    // 由 straight_track_side 一次性派生出的搜索侧与中线模式（循环外计算，避免每帧 switch）
+    SearchSide straight_side = BOTH;
+    MidLineMode straight_mode = MID_AVG;
+    switch (straight_track_side)
+    {
+    case LEFT_ONLY:
+        straight_side = LEFT_ONLY;
+        straight_mode = LEFT_OFFSET;
+        break;
+    case RIGHT_ONLY:
+        straight_side = RIGHT_ONLY;
+        straight_mode = RIGHT_OFFSET;
+        break;
+    default:
+        straight_side = BOTH;
+        straight_mode = MID_AVG;
+        break;
+    }
 
     auto pre_t = std::chrono::steady_clock::now();
     auto cur_t = pre_t;
@@ -122,7 +132,17 @@ int main()
             }
             pre_t = cur_t;
             cv::Mat frame = camera.captureFrame();
+            if (frame.empty())
+            {
+                std::cerr << "Error: Failed to capture frame from camera." << std::endl;
+                continue;
+            }
             cv::Mat frame_1 = camera.correctFrame(frame);
+            if (frame_1.empty())
+            {
+                std::cerr << "Error: Frame correction failed, using original frame." << std::endl;
+                frame_1 = frame;
+            }
             cv::flip(frame_1, frame, 1); // 水平翻转
 
             if (state == ProcessState::IDLE)
@@ -146,44 +166,23 @@ int main()
             }
             else
             {
-                // img_process.set_frame(frame);
-
-                // 预处理
-                cv::Mat binary_img = img_process.preprocess(frame);
-
-                if (state == ProcessState::RIGHT_TURNING || state == ProcessState::LEFT_TURNING)
+                try
                 {
-                    cv::Mat canvas = img_process.return_frame();
-
-                    img_process.get_side_line_task_1(binary_img, canvas, true);
-                    img_process.fit_polynomial2();
-
-                    img_process.draw_line(canvas, fps, state_name(state));
-
-                    cv::imshow("binary", binary_img);
-                    cv::imshow("canvas", canvas);
-                }
-
-                else
-                {
+                    cv::Mat process_frame = frame;
                     if (state == ProcessState::STRAIGHT_TRACKING)
                     {
-                        // 延时3s后进入CROSS状态
-                        if (std::chrono::steady_clock::now() - t0 > corner_delay_s_)
-                        {
-                            std::cout << "state: STRAIGHT_TRACKING -> CORSS after 3s" << std::endl;
-                            state = ProcessState::CROSS;
-                        }
+                        // 固定透视矩阵要求输入尺寸为 320x240；这一步不能交给
+                        // preprocess，否则必须先完成透视变换才能得到处理图像。
+                        cv::Mat perspective_input = frame;
+                        img_process.resize_frame(perspective_input);
+                        process_frame = vision_line::warpFixedGroundPerspective(perspective_input);
                     }
+                    // preprocess 负责按配置缩放、有效区域背景估计、二值化和闭运算。
+                    cv::Mat1b binary_img = img_process.preprocess(process_frame);
 
-                    cv::Mat canvas = img_process.return_frame();
-                    img_process.get_side_line_task_2(binary_img, canvas, true, false);
-                    img_process.calculate_mid_line(binary_img);
-                    img_process.fit_polynomial();
-
-                    if (state == ProcessState::CROSS)
+                    if (state == ProcessState::RIGHT_TURNING || state == ProcessState::LEFT_TURNING)
                     {
-                        std::vector<int> stop_mid = img_process.get_stop_line(binary_img, canvas, true);
+                        cv::Mat canvas = img_process.return_frame();
 
                         // 检查是否进入TURNING状态
                         float y_norm = 0.0f;
@@ -194,29 +193,41 @@ int main()
                         }
                     }
 
-                    if (state == ProcessState::TURNING)
+                        cv::imshow("binary", binary_img);
+                        cv::imshow("canvas", canvas);
+                    }
+                    else
                     {
-                        if (img_process.judge_turing_end(binary_img.cols, binary_img.rows, miss_line))
+                        SearchSide side = BOTH;
+                        MidLineMode mode = MID_AVG;
+                        if (state == ProcessState::STRAIGHT_TRACKING)
                         {
-                            int x_error = track_target_p(img_process.get_fit_mid_line(), config.tracking2_target_p_index, binary_img.cols, binary_img.rows);
-                            // std::cout << "x_error = " << x_error << std::endl;
-                            if (std::abs(x_error) <= turning_end_x_error_abs_max_)
-                            {
-                                state = ProcessState::TRACKING2;
-                                std::cout << "state: TURNING -> TRACKING2" << std::endl;
-                            }
+                            side = straight_side;
+                            mode = straight_mode;
                         }
-                        // std::cout << "TURNING state: miss_line = " << miss_line << std::endl;
+                        img_process.set_mid_line_mode(mode);
+
+                        cv::Mat canvas = img_process.return_frame();
+                        img_process.get_side_line_task_2(binary_img, canvas, true, false, side);
+                        img_process.calculate_mid_line(binary_img.size());
+                        img_process.fit_polynomial();
+
+                        img_process.draw_line(canvas, fps, state_name(state), TrackingTarget::STRAIGHT);
+
+                        cv::imshow("perspective", process_frame);
+                        cv::imshow("binary", binary_img);
+                        cv::imshow("canvas", canvas);
                     }
-
-                    if (state == ProcessState::TRACKING2)
-                    {
-                    }
-
-                    img_process.draw_line(canvas, fps, state_name(state));
-
-                    cv::imshow("binary", binary_img);
-                    cv::imshow("canvas", canvas);
+                }
+                catch (const cv::Exception &e)
+                {
+                    img_process.clear_lines();
+                    std::cerr << "OpenCV frame processing error: " << e.what() << std::endl;
+                }
+                catch (const std::exception &e)
+                {
+                    img_process.clear_lines();
+                    std::cerr << "Frame processing error: " << e.what() << std::endl;
                 }
             }
 

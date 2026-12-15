@@ -9,7 +9,6 @@
 4. 控制台会打印变换矩阵
 """
 
-import glob
 import os
 
 import cv2
@@ -49,7 +48,23 @@ class PerspectiveCalibration:
         self.display_image = self.image.copy()
         self.window_name = "选择4个点: 左上 -> 右上 -> 右下 -> 左下"
 
-        self.dst_rect = (0.07, 0.94, 0.4, 0.6)  # 目标矩形归一化坐标,分别为 左右上下
+        self.dst_rect = (0.30, 0.70, 0.25, 0.8)  # 目标矩形归一化坐标,分别为 左右上下
+
+    def set_det_rect(self, left: float, right: float, top: float, bottom: float):
+        """
+        设置目标矩形的归一化坐标
+
+        Args:
+            left: 左边界 (0.0 - 1.0)
+            right: 右边界 (0.0 - 1.0)
+            top: 上边界 (0.0 - 1.0)
+            bottom: 下边界 (0.0 - 1.0)
+        """
+        if not (0 <= left < right <= 1) or not (0 <= top < bottom <= 1):
+            raise ValueError(
+                "归一化坐标必须满足: 0 <= left < right <= 1 且 0 <= top < bottom <= 1"
+            )
+        self.dst_rect = (left, right, top, bottom)
 
     def mouse_callback(self, event, x, y, flags, param):  # noqa: ARG002
         """
@@ -189,6 +204,11 @@ class PerspectiveCalibration:
             dst_points,  # type: ignore[arg-type]
         )
 
+        # 计算实际边界尺寸并调整矩阵平移量
+        transformation_matrix, output_width, output_height = calculate_size(
+            src_points, transformation_matrix
+        )
+
         # 应用透视变换
         assert self.image is not None  # 已在__init__中检查
         warped_image = cv2.warpPerspective(
@@ -234,10 +254,12 @@ class PerspectiveCalibration:
                 2,
             )
 
-        # 调整图像大小以便并排显示
-        h, w = result_image.shape[:2]
-        result_resized = cv2.resize(result_image, (w // 2, h // 2))
-        warped_resized = cv2.resize(warped_image, (w // 2, h // 2))
+        # 调整图像大小以便并排显示：按各自宽高比缩放至等高
+        target_h = result_image.shape[0] // 2
+        result_new_w = int(result_image.shape[1] * target_h / result_image.shape[0])
+        warped_new_w = int(warped_image.shape[1] * target_h / warped_image.shape[0])
+        result_resized = cv2.resize(result_image, (result_new_w, target_h))
+        warped_resized = cv2.resize(warped_image, (warped_new_w, target_h))
 
         # 水平拼接
         combined = np.hstack((result_resized, warped_resized))
@@ -258,7 +280,7 @@ class PerspectiveCalibration:
         cv2.putText(
             combined,
             "Bird's Eye View (Warped)",
-            (w // 2 + 10, 20),
+            (result_new_w + 10, 20),
             cv2.FONT_HERSHEY_SIMPLEX,
             0.6,
             (0, 0, 0),
@@ -313,26 +335,55 @@ class PerspectiveCalibration:
             traceback.print_exc()
 
 
-def find_test_image(pictures_dir):
+def calculate_size(src_points, M):
     """
-    查找测试图片
+    计算透视变换后的实际尺寸并调整矩阵平移量
+
+    利用 perspectiveTransform 得到四个顶点变换后的坐标，
+    计算 xmin, xmax, ymin, ymax，进而得到 new_width 和 new_height，
+    并利用 xmin, ymin 修改矩阵的平移量。
 
     Args:
-        pictures_dir: 图片目录路径
+        src_points: 源点列表 [(x1,y1), (x2,y2), (x3,y3), (x4,y4)]
+        M: 原始透视变换矩阵 (3x3)
 
     Returns:
-        图片路径或None
+        new_matrix: 调整平移量后的矩阵 (3x3)
+        new_width: 变换后的宽度 (xmax - xmin)
+        new_height: 变换后的高度 (ymax - ymin)
     """
-    # 常见的图片格式
-    extensions = ["*.jpg", "*.jpeg", "*.png", "*.bmp"]
+    # perspectiveTransform 需要输入形状为 (N, 1, 2)
+    src_array = np.array(src_points, dtype=np.float32).reshape(-1, 1, 2)
 
-    for ext in extensions:
-        pattern = os.path.join(pictures_dir, ext)
-        files = glob.glob(pattern)
-        if files:
-            return files[0]  # 返回第一个找到的图片
+    # 计算四个顶点变换后的坐标
+    transformed_points = cv2.perspectiveTransform(src_array, M)
+    transformed_points = transformed_points.reshape(-1, 2)
 
-    return None
+    # 计算 xmin, xmax, ymin, ymax
+    xmin = float(np.min(transformed_points[:, 0]))
+    xmax = float(np.max(transformed_points[:, 0]))
+    ymin = float(np.min(transformed_points[:, 1]))
+    ymax = float(np.max(transformed_points[:, 1]))
+
+    new_width = int(xmax - xmin)
+    new_height = int(ymax - ymin)
+    print("new_width:", new_width, "new_height:", new_height)
+
+    # 利用 xmin, ymin 修改矩阵的平移量
+    # 注意：透视变换不能仅靠修改 [0,2]/[1,2] 来平移，
+    # 因为最终坐标会除以 w = M[2,0]*x + M[2,1]*y + M[2,2]，
+    # 必须左乘平移矩阵 T，即 M' = T @ M
+    T = np.array(
+        [
+            [1, 0, -xmin],
+            [0, 1, -ymin],
+            [0, 0, 1],
+        ],
+        dtype=np.float32,
+    )
+    new_matrix = T @ M
+
+    return new_matrix, new_width, new_height
 
 
 def main():
@@ -341,18 +392,20 @@ def main():
     script_dir = os.path.dirname(os.path.abspath(__file__))
     pictures_dir = os.path.join(os.path.dirname(script_dir), "pictures")
 
-    # 查找测试图片
-    image_path = r"D:\programs\ucar_ws\src\vision_line\pictures\captured_image_20260428_212542.jpg"
+    # 手动填入文件名（位于上一级目录的 pictures/ 下）
+    image_name = "captured_image_20260720_165810.jpg"
+    image_path = os.path.join(pictures_dir, image_name)
 
-    if image_path is None:
-        print(f"错误: 在 {pictures_dir} 目录下没有找到图片")
-        print("请将测试图片放到该目录下，支持格式: jpg, jpeg, png, bmp")
+    if not os.path.exists(image_path):
+        print(f"错误: 图片不存在: {image_path}")
+        print(f"请将测试图片放到 {pictures_dir} 目录下，支持格式: jpg, jpeg, png, bmp")
         return
 
     print(f"使用图片: {image_path}")
 
     # 创建标定工具并运行
     calibration = PerspectiveCalibration(image_path)
+    calibration.set_det_rect(0.3, 0.7, 0.20, 0.60)  # 可根据需要调整目标矩形
     calibration.run()
 
 

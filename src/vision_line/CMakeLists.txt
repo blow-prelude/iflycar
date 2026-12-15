@@ -9,14 +9,25 @@ project(vision_line)
 # # is used, also find other catkin packages
 find_package(catkin REQUIRED COMPONENTS
   geometry_msgs
+  nav_msgs
+  sensor_msgs
   roscpp
   rospy
   std_msgs
+  std_srvs
   cv_bridge
   image_transport
 )
 
 find_package(OpenCV REQUIRED)
+
+# RGA 用于硬件色域转换。该库和目标板架构相关，请在目标板或对应交叉编译环境中使用。
+set(RGA_ROOT ${CMAKE_CURRENT_SOURCE_DIR}/../../3rdparty/rga)
+set(RGA_INCLUDE_DIR ${RGA_ROOT}/include)
+
+# Use the static RGA archive: the bundled shared object requires
+# exp@GLIBC_2.29, while the target system provides glibc 2.28.
+set(RGA_LIBRARY ${RGA_ROOT}/libs/librga.a)
 
 if(OpenCV_FOUND)
   include_directories(${OpenCV_INCLUDE_DIRS})
@@ -150,8 +161,10 @@ catkin_package(
 # # The recommended prefix ensures that target names across packages don't collide
 add_executable(${PROJECT_NAME}_node src/vision_line.cpp)
 add_executable(${PROJECT_NAME}_node_fixed src/vision_line_fixed.cpp)
+add_executable(${PROJECT_NAME}_node_fixed_pro src/vision_line_fixed_pro.cpp)
 add_executable(find_way src/find_way.cpp)
 add_executable(find_way_ros src/find_way_ros.cpp)
+add_executable(find_way_ros_pro src/find_way_ros_pro.cpp)
 add_executable(camera_test src/camera_test.cpp)
 
 add_library(camera_capture src/camera_capture.cpp)
@@ -174,12 +187,19 @@ target_link_libraries(${PROJECT_NAME}_node
 target_link_libraries(${PROJECT_NAME}_node_fixed
   ${catkin_LIBRARIES}
 )
+target_link_libraries(${PROJECT_NAME}_node_fixed_pro
+  ${catkin_LIBRARIES}
+)
 target_link_libraries(find_way
   ${catkin_LIBRARIES}
   image_process
   camera_capture
 )
 target_link_libraries(find_way_ros
+  ${catkin_LIBRARIES}
+  image_process
+)
+target_link_libraries(find_way_ros_pro
   ${catkin_LIBRARIES}
   image_process
 )
@@ -190,6 +210,7 @@ target_link_libraries(camera_capture
 target_link_libraries(image_process
   ${catkin_LIBRARIES}
   ${OpenCV_LIBS}
+  ${RGA_LIBRARY}
 )
 
 target_link_libraries(camera_test
@@ -204,6 +225,12 @@ target_include_directories(${PROJECT_NAME}_node
   ${OpenCV_INCLUDE_DIRS}
 )
 target_include_directories(${PROJECT_NAME}_node_fixed
+  PUBLIC
+  include
+  ${catkin_INCLUDE_DIRS}
+  ${OpenCV_INCLUDE_DIRS}
+)
+target_include_directories(${PROJECT_NAME}_node_fixed_pro
   PUBLIC
   include
   ${catkin_INCLUDE_DIRS}
@@ -226,8 +253,15 @@ target_include_directories(image_process
   include
   ${catkin_INCLUDE_DIRS}
   ${OpenCV_INCLUDE_DIRS}
+  ${RGA_INCLUDE_DIR}
 )
 target_include_directories(find_way_ros
+  PUBLIC
+  include
+  ${catkin_INCLUDE_DIRS}
+  ${OpenCV_INCLUDE_DIRS}
+)
+target_include_directories(find_way_ros_pro
   PUBLIC
   include
   ${catkin_INCLUDE_DIRS}
@@ -238,6 +272,60 @@ target_include_directories(camera_test
   PUBLIC
   include
   ${OpenCV_INCLUDE_DIRS})
+
+add_library(ground_perspective src/ground_perspective.cpp)
+target_link_libraries(ground_perspective ${OpenCV_LIBS})
+target_include_directories(ground_perspective PUBLIC
+  include
+  ${catkin_INCLUDE_DIRS}
+  ${OpenCV_INCLUDE_DIRS})
+target_link_libraries(find_way ground_perspective)
+target_link_libraries(find_way_ros ground_perspective)
+target_link_libraries(find_way_ros_pro ground_perspective)
+target_compile_options(ground_perspective PRIVATE -std=c++11)
+
+add_executable(dynamic_ground_perspective_cpp
+  src/dynamic_ground_perspective.cpp)
+target_link_libraries(dynamic_ground_perspective_cpp
+  camera_capture
+  ground_perspective
+  ${catkin_LIBRARIES}
+  ${OpenCV_LIBS})
+target_include_directories(dynamic_ground_perspective_cpp PUBLIC
+  include
+  ${catkin_INCLUDE_DIRS}
+  ${OpenCV_INCLUDE_DIRS})
+target_compile_options(dynamic_ground_perspective_cpp PRIVATE -std=c++11)
+
+# if(CATKIN_ENABLE_TESTING)
+# catkin_add_gtest(test_ground_perspective
+# test/test_ground_perspective.cpp)
+# if(TARGET test_ground_perspective)
+# target_link_libraries(test_ground_perspective
+# gtest_main
+# ground_perspective
+# ${OpenCV_LIBS})
+# target_include_directories(test_ground_perspective PUBLIC
+# include
+# ${catkin_INCLUDE_DIRS}
+# ${OpenCV_INCLUDE_DIRS})
+# target_compile_options(test_ground_perspective PRIVATE -std=c++11)
+# endif()
+
+# # catkin_add_gtest(test_image_process
+# #   test/test_image_process.cpp)
+# # if(TARGET test_image_process)
+# #   target_link_libraries(test_image_process
+# #     gtest_main
+# #     image_process
+# #     ${OpenCV_LIBS})
+# #   target_include_directories(test_image_process PUBLIC
+# #     include
+# #     ${catkin_INCLUDE_DIRS}
+# #     ${OpenCV_INCLUDE_DIRS})
+# #   target_compile_options(test_image_process PRIVATE -std=c++11)
+# # endif()
+# endif()
 
 # ############
 # # Install ##

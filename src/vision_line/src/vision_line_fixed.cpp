@@ -1,25 +1,32 @@
 #include <ros/ros.h>
 #include "geometry_msgs/Twist.h"
+#include "sensor_msgs/LaserScan.h"
 #include "std_msgs/Float32MultiArray.h"
 #include "std_msgs/String.h"
+#include "std_srvs/SetBool.h"
+#include <limits>
 #include <vector>
 #include <cmath>
 #include <mutex>
+#include <stdexcept>
 
 class VisionErrorController
 {
 private:
     // 配置参数
-    const double MAX_ANGULAR_VEL = 1.0;    // 最大角速度 (rad/s)
-    const double MAX_LINEAR_VEL = 0.5;     // 最大线速度 (m/s)
-    const double MIN_LINEAR_VEL = 0.05;    // 最小线速度 (m/s)
-    const int PIXEL_ERROR_THRESHOLD = 10;  // x 误差收敛阈值
-    const int STABLE_COUNT_THRESHOLD = 5;  // 误差稳定计数阈值
-    const int Y_LOWER_BOUND = 280;         // y 值有效范围下限
-    const int Y_UPPER_BOUND = 460;         // y 值有效范围上限
-    const double X_REFERENCE = 0.0;        // x 方向参考值
-    const double Y_ERROR_TOLERANCE = 0.05; // y方向位置误差容忍值 (m)
-    const double LOOP_RATE = 50.0;         // 主循环频率 (Hz)
+    const double MAX_ANGULAR_VEL = 1.0;                        // 最大角速度 (rad/s)
+    const double MAX_LINEAR_VEL = 0.5;                         // 最大线速度 (m/s)
+    const double MIN_LINEAR_VEL = 0.05;                        // 最小线速度 (m/s)
+    const int PIXEL_ERROR_THRESHOLD = 10;                      // x 误差收敛阈值
+    const int STABLE_COUNT_THRESHOLD = 5;                      // 误差稳定计数阈值
+    const int Y_LOWER_BOUND = 225;                             // y 值有效范围下限
+    const int Y_UPPER_BOUND = 460;                             // y 值有效范围上限
+    const double X_REFERENCE = 0.0;                            // x 方向参考值
+    const double Y_ERROR_TOLERANCE = 0.05;                     // y方向位置误差容忍值 (m)
+    const double LOOP_RATE = 50.0;                             // 主循环频率 (Hz)
+    const double RADAR_STOP_DISTANCE = 0.1;                    // 前方挡板停车距离 (m)，固定值
+    const double RADAR_FRONT_HALF_ANGLE = 20.0 * M_PI / 180.0; // 前方检测半角
+    const double RADAR_SCAN_TIMEOUT = 0.5;                     // 雷达数据有效期 (s)
 
     // 方向机动状态机
     enum class ManeuverState
@@ -59,9 +66,21 @@ private:
     // 类成员变量
     ros::NodeHandle nh_; // ROS节点句柄
     ros::Publisher cmd_vel_pub_;
+    ros::NodeHandle nh_private_{"~"};
+    ros::ServiceServer enable_service_;
+    bool enabled_ = false;
+    double disabled_rate_ = 10.0;
     ros::Subscriber vision_sub_;
-    PIDController angular_pid_; // 角速度PID控制器
+    ros::Subscriber scan_sub_;
+    bool front_obstacle_detected_ = false;
+    bool front_scan_valid_ = false;
+    bool radar_stop_triggered_ = false;
+    double front_obstacle_distance_ = std::numeric_limits<double>::infinity();
+    ros::Time last_scan_time_;
+    PIDController angular_pid_; // 角速度PID控制器（按方向切换参数）
     PIDController linear_pid_;  // 线速度PID控制器
+    // straight 用 angular_pid_ 的现参数；left/right 用另一套。
+    std::string angular_pid_dir_; // 当前 angular_pid_ 装载的方向
     VisionData vision_data_;
     int start_vision_;
     int start_vision_line2_;
@@ -80,10 +99,24 @@ private:
     // 初始化PID参数
     void initPID()
     {
-        // 角速度PID参数
+        // 角速度PID参数（straight 初始装载）
         angular_pid_ = {0.007, 0.0, 0.007, 0, 0, 0, MAX_ANGULAR_VEL};
+        angular_pid_dir_ = "straight";
         // 线速度PID参数
         linear_pid_ = {0.5, 0.01, 0.05, 0, 0, 0, MAX_LINEAR_VEL};
+    }
+
+    // 按方向切换角速度PID参数；方向变化时清空积分与微分记忆。
+    // straight 用现参数；left/right 用另一套（待调）。
+    void applyAngularPIDForDir(const std::string &dir)
+    {
+        if (dir == angular_pid_dir_)
+            return;
+        if (dir == "straight")
+            angular_pid_ = {0.007, 0.0, 0.007, 0, 0, 0, MAX_ANGULAR_VEL};
+        else // left / right
+            angular_pid_ = {0.007, 0.0, 0.007, 0, 0, 0, MAX_ANGULAR_VEL};
+        angular_pid_dir_ = dir;
     }
 
     // PID计算函数（通用）
@@ -142,6 +175,8 @@ private:
     // 方向指令回调函数
     void directionCallback(const std_msgs::String::ConstPtr &msg)
     {
+        if (!enabled_ || radar_stop_triggered_)
+            return;
         std::string dir = msg->data;
 
         // stop 优先级最高：任何机动状态(IDLE/FORWARD/ROTATE/DONE)都立即停车
@@ -196,9 +231,82 @@ private:
         ROS_INFO("Maneuver: IDLE -> FORWARD (direction=%s)", dir.c_str());
     }
 
+    // /scan 回调：沿用 pro 版规则，只取车体正前方 +/-20 度内的最近有效量程。
+    void scanCallback(const sensor_msgs::LaserScan::ConstPtr &msg)
+    {
+        double min_range = std::numeric_limits<double>::infinity();
+        bool has_valid_range = false;
+
+        if (msg->angle_increment > 0.0)
+        {
+            const double min_range_limit = std::max(0.0, static_cast<double>(msg->range_min));
+            const double max_range_limit = static_cast<double>(msg->range_max);
+            const bool has_range_max = std::isfinite(max_range_limit) &&
+                                       max_range_limit > min_range_limit;
+            for (std::size_t i = 0; i < msg->ranges.size(); ++i)
+            {
+                double angle = msg->angle_min +
+                               static_cast<double>(i) * msg->angle_increment;
+                while (angle > M_PI)
+                    angle -= 2.0 * M_PI;
+                while (angle < -M_PI)
+                    angle += 2.0 * M_PI;
+
+                if (std::fabs(angle) > RADAR_FRONT_HALF_ANGLE)
+                    continue;
+
+                const double range = msg->ranges[i];
+                if (!std::isfinite(range) || range < min_range_limit ||
+                    (has_range_max && range > max_range_limit))
+                    continue;
+
+                has_valid_range = true;
+                min_range = std::min(min_range, range);
+            }
+        }
+
+        std::lock_guard<std::mutex> lock(data_mutex_);
+        front_scan_valid_ = has_valid_range;
+        front_obstacle_distance_ = min_range;
+        front_obstacle_detected_ = has_valid_range && min_range <= RADAR_STOP_DISTANCE;
+        last_scan_time_ = ros::Time::now();
+    }
+
+    // 首次检测到挡板时锁存停车，并通知总调度巡线完成。
+    bool stopForFrontObstacle(geometry_msgs::Twist &cmd)
+    {
+        bool detected = false;
+        bool valid = false;
+        double distance = std::numeric_limits<double>::infinity();
+        bool fresh = false;
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            detected = front_obstacle_detected_;
+            valid = front_scan_valid_;
+            distance = front_obstacle_distance_;
+            const double scan_age = (ros::Time::now() - last_scan_time_).toSec();
+            fresh = !last_scan_time_.isZero() && scan_age >= 0.0 &&
+                    scan_age <= RADAR_SCAN_TIMEOUT;
+        }
+
+        if (!valid || !fresh || !detected)
+            return false;
+
+        radar_stop_triggered_ = true;
+        is_stopped_ = true;
+        cmd = geometry_msgs::Twist();
+        ros::param::set("/vision_line_done", 1);
+        ROS_WARN("Front obstacle detected at %.3fm (threshold %.2fm): "
+                 "stopping and setting /vision_line_done=1",
+                 distance, RADAR_STOP_DISTANCE);
+        return true;
+    }
+
     // 视觉数据回调函数
     void visionCallback(const std_msgs::Float32MultiArray::ConstPtr &msg)
     {
+        if (!enabled_)
+            return;
         std::lock_guard<std::mutex> lock(data_mutex_);
 
         // 检查数据格式
@@ -234,12 +342,18 @@ public:
         // 创建发布者和订阅者
         cmd_vel_pub_ = nh_.advertise<geometry_msgs::Twist>("/cmd_vel", 10);
         vision_sub_ = nh_.subscribe("/vision_line", 10, &VisionErrorController::visionCallback, this);
+        scan_sub_ = nh_.subscribe("/scan", 10, &VisionErrorController::scanCallback, this);
         direction_sub_ = nh_.subscribe("/vision_line_direction", 10, &VisionErrorController::directionCallback, this);
         direction_pub_ = nh_.advertise<std_msgs::String>("/vision_line_direction_out", 10);
+        nh_private_.param("disabled_rate", disabled_rate_, 10.0);
+        if (disabled_rate_ <= 0.0)
+            throw std::invalid_argument("~disabled_rate must be > 0");
+        enable_service_ = nh_private_.advertiseService(
+            "set_enabled", &VisionErrorController::setEnabledCallback, this);
 
         // 读取参数服务器配置
         turning_angular_vel_ = nh_.param("/turning_angular_vel", 0.5);
-        forward_duration_ = 0.35 / 0.3;
+        forward_duration_ = 0.33 / 0.3;
         rotate_duration_ = (75.0 * M_PI / 180.0) / turning_angular_vel_;
         initPID();
 
@@ -252,6 +366,42 @@ public:
         ROS_INFO("Turning cmd angular: %.2frad/s", turning_angular_vel_);
     }
 
+    bool setEnabledCallback(std_srvs::SetBool::Request &request,
+                            std_srvs::SetBool::Response &response)
+    {
+        if (enabled_ == request.data)
+        {
+            response.success = true;
+            response.message = enabled_ ? "already enabled" : "already disabled";
+            return true;
+        }
+
+        enabled_ = request.data;
+        maneuver_state_ = ManeuverState::IDLE;
+        turning_mode_ = false;
+        is_stopped_ = false;
+        radar_stop_triggered_ = false;
+        stable_count_ = 0;
+        current_error_ = 0.0;
+        prev_start_vision_line2_ = 0;
+        initPID();
+        {
+            std::lock_guard<std::mutex> lock(data_mutex_);
+            vision_data_ = {0.0f, 0.0f, false, false};
+        }
+
+        if (!enabled_)
+        {
+            geometry_msgs::Twist stop;
+            cmd_vel_pub_.publish(stop);
+        }
+
+        response.success = true;
+        response.message = enabled_ ? "enabled" : "disabled";
+        ROS_INFO("Vision controller %s", response.message.c_str());
+        return true;
+    }
+
     // 数据处理函数
     void processVisionData()
     {
@@ -262,6 +412,13 @@ public:
         // 检查启动标志
         nh_.getParam("/start_vision1", start_vision_);
         nh_.getParam("/start_vision_line2", start_vision_line2_);
+
+        // 雷达停车一旦触发便保持最高优先级，等待节点被生命周期服务复位。
+        if (radar_stop_triggered_)
+        {
+            cmd_vel_pub_.publish(cmd);
+            return;
+        }
 
         // DONE 状态：停车等待 /start_vision1 == 1
         if (maneuver_state_ == ManeuverState::DONE)
@@ -332,31 +489,37 @@ public:
         bool start_line2_trigger = (start_vision_line2_ && !prev_start_vision_line2_);
         prev_start_vision_line2_ = start_vision_line2_;
 
-        if (start_line2_trigger && !turning_mode_)
+        if (stopForFrontObstacle(cmd))
         {
-            turning_mode_ = true;
-            turn_start_time_ = ros::Time::now();
-            ROS_INFO("TURNING active: enter fixed rotate mode (%.2fs)", FIXED_TURN_DURATION);
+            cmd_vel_pub_.publish(cmd);
+            return;
         }
 
-        if (turning_mode_)
-        {
-            if ((ros::Time::now() - turn_start_time_) >= ros::Duration(FIXED_TURN_DURATION))
-            {
-                turning_mode_ = false;
-                stable_count_ = 0;
-                current_error_ = 0.0;
-                nh_.setParam("/start_vision_line2", 0);
-                ROS_INFO("TURNING finished: fixed rotate done, set start_vision_line2=0");
-            }
-            else
-            {
-                turning_angular_vel_ = nh_.param("/turning_angular_vel", 0.5);
-                cmd.angular.z = turning_angular_vel_;
-                cmd_vel_pub_.publish(cmd);
-                return;
-            }
-        }
+        // if (start_line2_trigger && !turning_mode_)
+        // {
+        //     turning_mode_ = true;
+        //     turn_start_time_ = ros::Time::now();
+        //     ROS_INFO("TURNING active: enter fixed rotate mode (%.2fs)", FIXED_TURN_DURATION);
+        // }
+
+        // if (turning_mode_)
+        // {
+        //     if ((ros::Time::now() - turn_start_time_) >= ros::Duration(FIXED_TURN_DURATION))
+        //     {
+        //         turning_mode_ = false;
+        //         stable_count_ = 0;
+        //         current_error_ = 0.0;
+        //         nh_.setParam("/start_vision_line2", 0);
+        //         ROS_INFO("TURNING finished: fixed rotate done, set start_vision_line2=0");
+        //     }
+        //     else
+        //     {
+        //         turning_angular_vel_ = nh_.param("/turning_angular_vel", 0.5);
+        //         cmd.angular.z = turning_angular_vel_;
+        //         cmd_vel_pub_.publish(cmd);
+        //         return;
+        //     }
+        // }
 
         if (is_stopped_)
         {
@@ -385,6 +548,9 @@ public:
         nh_.getParam("/target_y", target_y_);
         current_y_ = nh_.param("CarY", 0.0);
         double y_err = target_y_ - current_y_;
+
+        // 按当前方向选用角速度PID参数（切换时清空积分/微分记忆）
+        applyAngularPIDForDir(last_direction_);
 
         // 处理视觉数据（y在有效范围时计算速度）
         if (y >= Y_LOWER_BOUND && y <= Y_UPPER_BOUND)
@@ -431,9 +597,16 @@ public:
         ros::Rate rate(LOOP_RATE);
         while (ros::ok())
         {
-            processVisionData();
             ros::spinOnce();
-            rate.sleep();
+            if (enabled_)
+            {
+                processVisionData();
+                rate.sleep();
+            }
+            else
+            {
+                ros::WallDuration(1.0 / disabled_rate_).sleep();
+            }
         }
     }
 };
