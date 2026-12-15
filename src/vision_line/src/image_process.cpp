@@ -1312,10 +1312,22 @@ void ImageProcess::scan_side_lines(const ValidatedScanFrame &frame,
         // 搜索左边线
         if (side != RIGHT_ONLY)
         {
+            // 逐行计算相邻像素差异，避免计算整张图
+            cv::Mat row_mask = (img.row(y) == 0);
+            cv::Mat row_left = row_mask(cv::Range::all(), cv::Range(0, img_w - 1));
+            cv::Mat row_right = row_mask(cv::Range::all(), cv::Range(1, img_w));
+            cv::Mat row_diff;
+            cv::bitwise_xor(row_left, row_right, row_diff);
+
+            // 动态搜索：二段阶梯
+            float y_norm = y / img_h;
+            int cur_range = y_norm > this->config_.search_range_threshold ? this->config_.search_range_wide : this->config_.search_range_narrow;
+
+            // 搜索左边线
             if (left_stable_flag)
             {
                 // 左侧稳定时，围绕上一帧位置向左右搜索
-                search_left_start = std::min(prev_row_left_x + cur_range, max_edge_x);
+                search_left_start = std::min(prev_row_left_x + cur_range, img_w - 2);
                 search_left_end = std::max(prev_row_left_x - cur_range, 0);
             }
             else
@@ -1399,21 +1411,19 @@ void ImageProcess::scan_side_lines(const ValidatedScanFrame &frame,
                         }
                     }
                 }
+            }
 
-                // miss计数逻辑应该在left_added条件之外：稳定阶段未加入的点
-                // 计 miss；未稳定阶段仅因 x 跳变被拒的候选计 miss，稳定点
-                // 缓冲区的正常积累不算 miss。
-                if ((left_stable_flag && !left_added) || left_far_jump)
-                    miss_left_count++;
-                else
-                    miss_left_count = 0;
-                if (miss_left_count > this->config_.miss_threshold)
-                {
-                    miss_left_count = 0;
-                    prev_row_left_x = mid_x - this->config_.search_offset;
-                    left_stable_flag = false; // 重置稳定标志，避免使用错误的搜索范围
-                    left_stable_buf.clear();  // 清空稳定缓冲区
-                }
+            // 如果当前行没有加入边线，则进入miss计数
+            if (left_stable_flag && !left_added)
+                miss_left_count++;
+            else
+                miss_left_count = 0;
+            if (miss_left_count > this->config_.miss_threshold)
+            {
+                miss_left_count = 0;
+                prev_row_left_x = mid_x - this->config_.search_offset;
+                left_stable_flag = false; // 重置稳定标志，避免使用错误的搜索范围
+                left_stable_buf.clear();  // 清空稳定缓冲区
             }
         }
 
@@ -1424,13 +1434,13 @@ void ImageProcess::scan_side_lines(const ValidatedScanFrame &frame,
             {
                 // 右侧稳定时，围绕上一帧位置向左右搜索
                 search_right_start = std::max(prev_row_right_x - cur_range, 0);
-                search_right_end = std::min(prev_row_right_x + cur_range, max_edge_x);
+                search_right_end = std::min(prev_row_right_x + cur_range, img_w - 2);
             }
             else
             {
                 // 右侧不稳定时，从中线偏右位置向右搜索到图像边缘
                 search_right_start = mid_x + this->config_.search_offset;
-                search_right_end = max_edge_x;
+                search_right_end = img_w - 2;
             }
 
             normalize_search_range(search_right_start, search_right_end, max_edge_x, false);
@@ -1505,21 +1515,19 @@ void ImageProcess::scan_side_lines(const ValidatedScanFrame &frame,
                         }
                     }
                 }
+            }
 
-                // miss计数逻辑应该在right_added条件之外：稳定阶段未加入的
-                // 点计 miss；未稳定阶段仅因 x 跳变被拒的候选计 miss，稳定点
-                // 缓冲区的正常积累不算 miss。
-                if ((right_stable_flag && !right_added) || right_far_jump)
-                    miss_right_count++;
-                else
-                    miss_right_count = 0;
-                if (miss_right_count > this->config_.miss_threshold)
-                {
-                    miss_right_count = 0;
-                    prev_row_right_x = mid_x + this->config_.search_offset;
-                    right_stable_flag = false; // 重置稳定标志，避免使用错误的搜索范围
-                    right_stable_buf.clear();  // 清空稳定缓冲区
-                }
+            // miss计数逻辑
+            if (right_stable_flag && !right_added)
+                miss_right_count++;
+            else
+                miss_right_count = 0;
+            if (miss_right_count > this->config_.miss_threshold)
+            {
+                miss_right_count = 0;
+                prev_row_right_x = mid_x + this->config_.search_offset;
+                right_stable_flag = false; // 重置稳定标志，避免使用错误的搜索范围
+                right_stable_buf.clear();  // 清空稳定缓冲区
             }
         }
 

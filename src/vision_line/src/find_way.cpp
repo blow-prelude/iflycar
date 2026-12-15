@@ -184,13 +184,14 @@ int main()
                     {
                         cv::Mat canvas = img_process.return_frame();
 
-                        const float left_weight = (state == ProcessState::LEFT_TURNING) ? 0.55f : 0.45f;
-                        img_process.set_mid_line_mode(MID_AVG);
-                        img_process.get_side_line_task_1(binary_img, canvas, true);
-                        img_process.calculate_mid_line(binary_img.size(), left_weight);
-                        img_process.fit_polynomial2();
-
-                        img_process.draw_line(canvas, fps, state_name(state), TrackingTarget::TURNING);
+                        // 检查是否进入TURNING状态
+                        float y_norm = 0.0f;
+                        if (img_process.judge_enter_turning(stop_mid, binary_img.rows, binary_img.cols, y_norm))
+                        {
+                            state = ProcessState::TURNING;
+                            std::cout << "state: CROSS -> TURNING at y=" << y_norm << std::endl;
+                        }
+                    }
 
                         cv::imshow("binary", binary_img);
                         cv::imshow("canvas", canvas);
